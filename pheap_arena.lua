@@ -1,379 +1,520 @@
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local CoreGui = game:GetService("CoreGui")
-local StarterGui = game:GetService("StarterGui")
+local Plrs = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local Run = game:GetService("RunService")
+local CG = game:GetService("CoreGui")
+local SG = game:GetService("StarterGui")
+local LP = Plrs.LocalPlayer
+local cam = workspace.CurrentCamera
 
-local function notify(title, text, duration)
-    pcall(function()
-        StarterGui:SetCore("SendNotification", {
-            Title = title,
-            Text = text,
-            Duration = duration or 3,
-        })
-    end)
-end
+local getu = debug.getupvalues or getupvalues
+local setu = debug.setupvalue or setupvalue
 
-local getupvalues = debug.getupvalues or getupvalues
-local setupvalue = debug.setupvalue or setupvalue
-
-if not getupvalues or not setupvalue then
-    notify("Silent Aim", "Fail: Executor khong ho tro getupvalues/setupvalue", 4)
+if not getu or not setu then
+    pcall(SG.SetCore, SG, "SendNotification", {Title = "luhscripter", Text = "getupvalues unsupported", Duration = 4})
     return
 end
 
-local LocalPlayer = Players.LocalPlayer
-if LocalPlayer:GetAttribute("Shooter_Client_Loaded") ~= true then
-    LocalPlayer:GetAttributeChangedSignal("Shooter_Client_Loaded"):Wait()
+local S = {
+    Enabled = true,
+    Auto = true,
+    Delay = 0.05,
+    Part = "Head",
+    Chance = 100,
+    Range = 1500,
+    Players = true,
+    Bots = true,
+    Dummies = true,
+    Box = true,
+    Tracer = true,
+    Health = true,
+    Dist = true,
+    TracerColor = Color3.fromRGB(255, 40, 40),
+    BoxColor = Color3.fromRGB(255, 48, 58),
+}
+getgenv().CleusSA = S
+
+local t0 = os.clock()
+while LP:GetAttribute("Shooter_Client_Loaded") ~= true and os.clock() - t0 < 40 do
+    task.wait(0.1)
 end
 
-local Modules = ReplicatedStorage:WaitForChild("Modules")
-local AutoShootModule = require(Modules:WaitForChild("AutoShootModule"))
-local CrosshairView = require(Modules:WaitForChild("CrosshairView"))
+local Mods = RS:WaitForChild("Modules", 30)
+if not Mods then return end
 
-local RequestActionSync = ReplicatedStorage
-    :WaitForChild("SystemResources")
-    :WaitForChild("BufferCache")
-    :WaitForChild("RequestActionSync")
+local function req(par, name, timeout)
+    local inst = par:WaitForChild(name, timeout or 30)
+    if not inst then return nil end
+    local s = os.clock()
+    while os.clock() - s < (timeout or 30) do
+        local ok, res = pcall(require, inst)
+        if ok then return res end
+        task.wait(0.2)
+    end
+    return nil
+end
 
-local ReplicateFakeBullet = ReplicatedStorage
-    :WaitForChild("Events")
-    :WaitForChild("RemoteEvents")
-    :WaitForChild("ReplicateFakeBullet")
+local AutoShoot = req(Mods, "AutoShootModule")
+local Crosshair = req(Mods, "CrosshairView", 15)
+if not AutoShoot then return end
 
-local AttemptShoot = nil
-for _, uv in pairs(getupvalues(AutoShootModule.OnShoot)) do
+local Sync = RS:FindFirstChild("SystemResources")
+    and RS.SystemResources:FindFirstChild("BufferCache")
+    and RS.SystemResources.BufferCache:FindFirstChild("RequestActionSync")
+if not Sync then
+    Sync = RS:WaitForChild("SystemResources", 20)
+        and RS.SystemResources:WaitForChild("BufferCache", 20)
+        and RS.SystemResources.BufferCache:WaitForChild("RequestActionSync", 20)
+end
+if not Sync then return end
+
+local FBullet = RS:FindFirstChild("Events")
+    and RS.Events:FindFirstChild("RemoteEvents")
+    and RS.Events.RemoteEvents:FindFirstChild("ReplicateFakeBullet")
+
+local Shoot
+for _, uv in pairs(getu(AutoShoot.OnShoot)) do
     if typeof(uv) == "function" then
-        for _, innerUv in pairs(getupvalues(uv)) do
-            if innerUv == RequestActionSync then
-                AttemptShoot = uv
+        for _, i in pairs(getu(uv)) do
+            if i == Sync then
+                Shoot = uv
                 break
             end
         end
     end
-    if AttemptShoot then
-        break
-    end
+    if Shoot then break end
 end
-
-if not AttemptShoot then
-    notify("Silent Aim", "Fail: Khong tim thay AttemptShoot (co the da bat truoc do)", 4)
+if not Shoot then
+    pcall(SG.SetCore, SG, "SendNotification", {Title = "Cleus", Text = "shoot func not found", Duration = 4})
     return
 end
 
-getgenv().SilentAim = {
-    Enabled = true,
-    TargetBots = true,
-    TargetDummies = true,
-    HitPart = "Head",
-    HeadshotChance = 100,
-    HitChance = 100,
-    MaxDistance = 1000,
-    ESPEnabled = true,
-    ESPColor = Color3.fromRGB(255, 60, 60),
-    ESPBotColor = Color3.fromRGB(255, 180, 50),
-}
+local drawn = false
+pcall(function()
+    local l = Drawing.new("Line")
+    l:Remove()
+    drawn = true
+end)
 
-local espRoot = Instance.new("Folder")
-espRoot.Name = "ESPHighlights"
-espRoot.Parent = (gethui and gethui()) or CoreGui
+local hit = {position = Vector3.zero, instance = nil, model = nil, humanoid = nil, headshot = false}
+local hits = {hit}
 
-local espPool = {}
-local activeESP = {}
+local origin = Vector3.zero
+local bM, bP, bH, bPos, bScore
+local lastPos
+local bots, dummies
 
-local function acquireHighlight()
-    local hl = table.remove(espPool)
-    if not hl then
-        hl = Instance.new("Highlight")
-        hl.FillTransparency = 1
-        hl.OutlineTransparency = 0
-        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Parent = espRoot
+local function partOf(model)
+    if S.Part == "Head" then
+        return model:FindFirstChild("Head") or model:FindFirstChild("HeadHitbox")
+            or model:FindFirstChild("UpperTorso") or model:FindFirstChild("HumanoidRootPart")
     end
-    return hl
+    return model:FindFirstChild(S.Part) or model:FindFirstChild("HumanoidRootPart")
 end
 
-local function releaseHighlight(model)
-    local hl = activeESP[model]
-    if hl then
-        activeESP[model] = nil
-        hl.Enabled = false
-        hl.Adornee = nil
-        table.insert(espPool, hl)
+local function scan(model)
+    if not model or model == LP.Character or not model:IsDescendantOf(workspace) then return end
+    if model:GetAttribute("CurrentHighlight") == "SpawnProtection" then return end
+    local h = model:FindFirstChildOfClass("Humanoid")
+    if h and h.Health <= 0 then return end
+    local p = partOf(model)
+    if not p or not p:IsA("BasePart") then return end
+    local pos = p.Position
+    local dx, dy, dz = pos.X - origin.X, pos.Y - origin.Y, pos.Z - origin.Z
+    local d = dx * dx + dy * dy + dz * dz
+    if d > S.Range * S.Range then return end
+    if not bScore or d < bScore then
+        bScore = d
+        bM = model
+        bP = p
+        bH = h
+        bPos = pos
     end
 end
 
-local function attachESP(model, color)
-    local cfg = getgenv().SilentAim
-    if not cfg.ESPEnabled or not model or model == LocalPlayer.Character then
-        return
-    end
-    local hl = activeESP[model]
-    if not hl then
-        hl = acquireHighlight()
-        activeESP[model] = hl
-    end
-    hl.OutlineColor = color
-    hl.Adornee = model
-    hl.Enabled = true
-end
+local function find(o)
+    cam = workspace.CurrentCamera
+    if not cam then return false end
+    origin = o
+    bM, bP, bH, bPos, bScore = nil, nil, nil, nil, nil
+    local ranged = LP:GetAttribute("InShootingRange") == true
 
-local function watchModelESP(model, color)
-    if not model or model == LocalPlayer.Character then
-        return
-    end
-    attachESP(model, color)
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    if hum then
-        hum.Died:Connect(function()
-            releaseHighlight(model)
-        end)
-    end
-    model.AncestryChanged:Connect(function(_, parent)
-        if not parent then
-            releaseHighlight(model)
+    if S.Players then
+        for _, p in ipairs(Plrs:GetPlayers()) do
+            if p ~= LP and p:GetAttribute("Deployed") ~= false then
+                if ranged or p:GetAttribute("InShootingRange") == true then
+                    scan(p.Character)
+                end
+            end
         end
-    end)
+    end
+    if S.Bots then
+        if not bots or not bots.Parent then bots = workspace:FindFirstChild("BotCharacters") end
+        if bots then
+            for _, m in ipairs(bots:GetChildren()) do
+                if m:IsA("Model") then scan(m) end
+            end
+        end
+    end
+    if S.Dummies then
+        if not dummies or not dummies.Parent then
+            local sr = workspace:FindFirstChild("Shooting Range")
+            dummies = sr and sr:FindFirstChild("Dummies") or nil
+        end
+        if dummies then
+            for _, m in ipairs(dummies:GetChildren()) do
+                if m:IsA("Model") then scan(m) end
+            end
+        end
+    end
+    return bM ~= nil
 end
 
-local function watchPlayerESP(p)
-    if p == LocalPlayer then
-        return
-    end
-    if p.Character then
-        watchModelESP(p.Character, getgenv().SilentAim.ESPColor)
-    end
-    p.CharacterAdded:Connect(function(char)
-        watchModelESP(char, getgenv().SilentAim.ESPColor)
-    end)
-    p.CharacterRemoving:Connect(function(char)
-        releaseHighlight(char)
-    end)
+local function line(t, c)
+    local l = Drawing.new("Line")
+    l.Thickness = t
+    l.Color = c
+    l.Transparency = 1
+    l.Visible = false
+    return l
 end
 
-for _, p in ipairs(Players:GetPlayers()) do
-    watchPlayerESP(p)
+local tracers = {}
+
+local function tracer(pos)
+    if not drawn or not S.Tracer then return end
+    local ok, l = pcall(line, 1.4, S.TracerColor)
+    if not ok then return end
+    table.insert(tracers, {l = l, p = pos, t = os.clock()})
 end
-Players.PlayerAdded:Connect(watchPlayerESP)
-Players.PlayerRemoving:Connect(function(p)
-    if p.Character then
-        releaseHighlight(p.Character)
+
+local hlPool, hlHeld = {}, {}
+local hlRoot = Instance.new("Folder")
+hlRoot.Name = "esp_hl"
+hlRoot.Parent = (gethui and gethui()) or CG
+
+local function highlight(model, on)
+    local h = hlHeld[model]
+    if on then
+        if not h then
+            h = table.remove(hlPool) or Instance.new("Highlight")
+            h.FillColor = Color3.fromRGB(255, 40, 50)
+            h.FillTransparency = 0.78
+            h.OutlineColor = Color3.fromRGB(255, 70, 80)
+            h.OutlineTransparency = 0.05
+            h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            h.Parent = hlRoot
+            hlHeld[model] = h
+        end
+        h.Adornee = model
+        h.Enabled = true
+    elseif h then
+        h.Enabled = false
+        h.Adornee = nil
+        hlHeld[model] = nil
+        table.insert(hlPool, h)
+    end
+end
+
+local ProxySync = {}
+function ProxySync:FireServer(payload, ...)
+    if S.Enabled and typeof(payload) == "table" and payload.origin and payload.direction and payload.hits then
+        if S.Chance >= 100 or math.random(1, 100) <= S.Chance then
+            if find(payload.origin) then
+                payload.direction = (bPos - payload.origin).Unit
+                payload.hitPosition = nil
+                payload.hitInstance = nil
+                hit.position = bPos
+                hit.instance = bP
+                hit.model = bM
+                hit.humanoid = bH
+                hit.headshot = bP.Name == "Head" or bP.Name == "HeadHitbox"
+                payload.hits = hits
+                lastPos = bPos
+                tracer(bPos)
+                if Crosshair and Crosshair.hitmarker then
+                    pcall(Crosshair.hitmarker, hit.headshot)
+                end
+            else
+                lastPos = nil
+            end
+        end
+    end
+    return Sync:FireServer(payload, ...)
+end
+
+local ProxyBullet = {}
+function ProxyBullet:FireServer(cf, vec, dist, ...)
+    if S.Enabled and lastPos and typeof(cf) == "CFrame" then
+        local d = lastPos - cf.Position
+        local m = d.Magnitude
+        if m > 0.5 then
+            vec = d / m
+            dist = m
+        end
+    end
+    if FBullet then
+        return FBullet:FireServer(cf, vec, dist, ...)
+    end
+    return nil
+end
+
+local orig = {}
+local ok = false
+for i, uv in pairs(getu(Shoot)) do
+    if uv == Sync then
+        orig[i] = uv
+        setu(Shoot, i, ProxySync)
+        ok = true
+    elseif uv == FBullet then
+        orig[i] = uv
+        setu(Shoot, i, ProxyBullet)
+    end
+end
+if not ok then return end
+
+task.spawn(function()
+    while true do
+        task.wait(S.Delay)
+        if S.Enabled and S.Auto and Shoot then
+            if not pcall(Shoot, AutoShoot) then pcall(Shoot) end
+        end
     end
 end)
 
-local cachedBots = workspace:FindFirstChild("BotCharacters")
-if cachedBots then
-    for _, m in ipairs(cachedBots:GetChildren()) do
-        if m:IsA("Model") then
-            watchModelESP(m, getgenv().SilentAim.ESPBotColor)
-        end
+local entries = {}
+
+local function entry(model)
+    local e = entries[model]
+    if e then return e end
+    e = {b = {}}
+    for i = 1, 8 do e.b[i] = line(1, S.BoxColor) end
+    e.hb = line(3, Color3.fromRGB(10, 10, 10))
+    e.hf = line(3, Color3.fromRGB(70, 255, 130))
+    if drawn then
+        e.d = Drawing.new("Text")
+        e.d.Size = 12
+        e.d.Color = Color3.fromRGB(255, 225, 225)
+        e.d.Center = true
+        e.d.Outline = true
+        e.d.OutlineColor = Color3.fromRGB(0, 0, 0)
+        e.d.Visible = false
     end
-    cachedBots.ChildAdded:Connect(function(m)
-        if m:IsA("Model") then
-            watchModelESP(m, getgenv().SilentAim.ESPBotColor)
-        end
-    end)
+    entries[model] = e
+    return e
 end
 
-local hitEntry = {
-    position = Vector3.zero,
-    instance = nil,
-    model = nil,
-    humanoid = nil,
-    headshot = false,
-}
-local hitsList = { hitEntry }
-
-local bestModel = nil
-local bestPart = nil
-local bestHumanoid = nil
-local bestPos = nil
-local bestDistSq = math.huge
-local cam = workspace.CurrentCamera
-local cx, cy = 0, 0
-local maxDistSq = 1000000
-local currentOrigin = Vector3.zero
-local cachedDummies = nil
-local lastTargetPos = nil
-
-local function getTargetPart(model, hitPart, hsChance)
-    local partName = hitPart
-    if partName == "Random" then
-        partName = (math.random(1, 100) <= hsChance) and "Head" or "UpperTorso"
-    end
-    if partName == "Head" then
-        return model:FindFirstChild("Head")
-            or model:FindFirstChild("HeadHitbox")
-            or model:FindFirstChild("UpperTorso")
-            or model:FindFirstChild("HumanoidRootPart")
-    end
-    return model:FindFirstChild(partName) or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
+local function hide(e)
+    for _, l in ipairs(e.b) do l.Visible = false end
+    e.hb.Visible = false
+    e.hf.Visible = false
+    if e.d then e.d.Visible = false end
 end
 
-local function checkCandidate(model, hitPart, hsChance)
-    if not model or model == LocalPlayer.Character then
-        return
-    end
-    if model:GetAttribute("CurrentHighlight") == "SpawnProtection" then
-        return
-    end
-
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    if hum and hum.Health <= 0 then
-        return
-    end
-
-    local part = getTargetPart(model, hitPart, hsChance)
-    if not part or not part:IsA("BasePart") then
-        return
-    end
-
-    local pos = part.Position
-    local dx3 = pos.X - currentOrigin.X
-    local dy3 = pos.Y - currentOrigin.Y
-    local dz3 = pos.Z - currentOrigin.Z
-    if (dx3 * dx3 + dy3 * dy3 + dz3 * dz3) > maxDistSq then
-        return
-    end
-
-    local screenPos, onScreen = cam:WorldToViewportPoint(pos)
-    if not onScreen or screenPos.Z <= 0 then
-        return
-    end
-
-    local dx = screenPos.X - cx
-    local dy = screenPos.Y - cy
-    local distSq = dx * dx + dy * dy
-    if distSq < bestDistSq then
-        bestDistSq = distSq
-        bestModel = model
-        bestPart = part
-        bestHumanoid = hum
-        bestPos = pos
-    end
+local function drop(model)
+    local e = entries[model]
+    if not e then return end
+    entries[model] = nil
+    highlight(model, false)
+    for _, l in ipairs(e.b) do pcall(function() l:Remove() end) end
+    pcall(function() e.hb:Remove() end)
+    pcall(function() e.hf:Remove() end)
+    if e.d then pcall(function() e.d:Remove() end) end
 end
 
-local function findClosestToCrosshair(origin, cfg)
-    cam = workspace.CurrentCamera
-    if not cam then
-        return false
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function render(model)
+    local h = model:FindFirstChildOfClass("Humanoid")
+    if h and h.Health <= 0 then
+        local e = entries[model]
+        if e then hide(e) end
+        return
+    end
+
+    local okb, cf, sz = pcall(model.GetBoundingBox, model)
+    if not okb or not cf or not sz then return end
+    if (cf.Position - cam.CFrame.Position).Magnitude > 2000 then
+        local e = entries[model]
+        if e then hide(e) end
+        return
     end
 
     local vp = cam.ViewportSize
-    cx = vp.X * 0.5
-    cy = vp.Y * 0.5
-    maxDistSq = cfg.MaxDistance * cfg.MaxDistance
-    currentOrigin = origin
+    local x0, y0, x1, y1
+    local vis = true
 
-    bestModel = nil
-    bestPart = nil
-    bestHumanoid = nil
-    bestPos = nil
-    bestDistSq = math.huge
-
-    local hitPart = cfg.HitPart
-    local hsChance = cfg.HeadshotChance
-    local inRange = LocalPlayer:GetAttribute("InShootingRange") == true
-
-    local players = Players:GetPlayers()
-    for i = 1, #players do
-        local p = players[i]
-        if p ~= LocalPlayer and p:GetAttribute("Deployed") ~= false then
-            if not inRange and p:GetAttribute("InShootingRange") ~= true then
-                local char = p.Character
-                if char then
-                    checkCandidate(char, hitPart, hsChance)
+    for xi = -0.5, 0.5, 1 do
+        for yi = -0.5, 0.5, 1 do
+            for zi = -0.5, 0.5, 1 do
+                local w = cf:PointToWorldSpace(Vector3.new(sz.X * xi, sz.Y * yi, sz.Z * zi))
+                local sp, on = cam:WorldToViewportPoint(w)
+                if on then
+                    x0 = math.min(x0 or sp.X, sp.X)
+                    x1 = math.max(x1 or sp.X, sp.X)
+                    y0 = math.min(y0 or sp.Y, sp.Y)
+                    y1 = math.max(y1 or sp.Y, sp.Y)
+                elseif sp.Z > 0 then
+                    x0 = math.min(x0 or sp.X, clamp(sp.X, 0, vp.X))
+                    x1 = math.max(x1 or sp.X, clamp(sp.X, 0, vp.X))
+                    y0 = math.min(y0 or sp.Y, clamp(sp.Y, 0, vp.Y))
+                    y1 = math.max(y1 or sp.Y, clamp(sp.Y, 0, vp.Y))
+                else
+                    vis = false
                 end
             end
         end
     end
 
-    if cfg.TargetBots then
-        if not cachedBots or not cachedBots.Parent then
-            cachedBots = workspace:FindFirstChild("BotCharacters")
-        end
-        if cachedBots then
-            local bots = cachedBots:GetChildren()
-            for i = 1, #bots do
-                local m = bots[i]
-                if m:IsA("Model") then
-                    checkCandidate(m, hitPart, hsChance)
-                end
-            end
+    if not vis or not x0 then
+        local e = entries[model]
+        if e then hide(e) end
+        return
+    end
+
+    x0 = clamp(x0 - 2, 0, vp.X)
+    x1 = clamp(x1 + 2, 0, vp.X)
+    y0 = clamp(y0 - 2, 0, vp.Y)
+    y1 = clamp(y1 + 2, 0, vp.Y)
+
+    local w = x1 - x0
+    local hh = y1 - y0
+    if w < 2 or hh < 3 then return end
+
+    local e = entry(model)
+    local seg = math.min(w, hh) * 0.22
+
+    local pts = {
+        {Vector2.new(x0, y0), Vector2.new(x0 + seg, y0)},
+        {Vector2.new(x0, y0), Vector2.new(x0, y0 + seg)},
+        {Vector2.new(x1, y0), Vector2.new(x1 - seg, y0)},
+        {Vector2.new(x1, y0), Vector2.new(x1, y0 + seg)},
+        {Vector2.new(x1, y1), Vector2.new(x1 - seg, y1)},
+        {Vector2.new(x1, y1), Vector2.new(x1, y1 - seg)},
+        {Vector2.new(x0, y1), Vector2.new(x0 + seg, y1)},
+        {Vector2.new(x0, y1), Vector2.new(x0, y1 - seg)},
+    }
+    for i = 1, 8 do
+        local l = e.b[i]
+        l.From = pts[i][1]
+        l.To = pts[i][2]
+        l.Color = S.BoxColor
+        l.Visible = true
+    end
+
+    if S.Health and h then
+        local frac = math.clamp(h.Health / math.max(h.MaxHealth, 1), 0, 1)
+        local bx = x0 - 6
+        e.hb.Visible = true
+        e.hb.From = Vector2.new(bx, y0)
+        e.hb.To = Vector2.new(bx, y1)
+        e.hf.Visible = frac > 0.01
+        e.hf.From = Vector2.new(bx, y1 - hh * frac)
+        e.hf.To = Vector2.new(bx, y1)
+        e.hf.Color = Color3.fromRGB(255, 55, 55):Lerp(Color3.fromRGB(70, 255, 130), frac)
+    else
+        e.hb.Visible = false
+        e.hf.Visible = false
+    end
+
+    if e.d then
+        if S.Dist then
+            local dist = math.floor((cf.Position - cam.CFrame.Position).Magnitude + 0.5)
+            e.d.Text = tostring(dist) .. "m"
+            e.d.Position = Vector2.new((x0 + x1) * 0.5, y1 + 4)
+            e.d.Visible = true
+        else
+            e.d.Visible = false
         end
     end
 
-    if cfg.TargetDummies then
-        if not cachedDummies or not cachedDummies.Parent then
-            local sr = workspace:FindFirstChild("Shooting Range")
-            cachedDummies = sr and sr:FindFirstChild("Dummies") or nil
-        end
-        if cachedDummies then
-            local dummies = cachedDummies:GetChildren()
-            for i = 1, #dummies do
-                local m = dummies[i]
-                if m:IsA("Model") then
-                    checkCandidate(m, hitPart, hsChance)
-                end
-            end
-        end
-    end
-
-    return bestModel ~= nil
+    highlight(model, true)
 end
 
-local ProxyActionSync = {}
-function ProxyActionSync:FireServer(payload, ...)
-    local cfg = getgenv().SilentAim
-    if cfg.Enabled and typeof(payload) == "table" and payload.origin and payload.direction and payload.hits then
-        if cfg.HitChance >= 100 or math.random(1, 100) <= cfg.HitChance then
-            if findClosestToCrosshair(payload.origin, cfg) then
-                local isHeadshot = (bestPart.Name == "Head" or bestPart.Name == "HeadHitbox")
-                payload.direction = (bestPos - payload.origin).Unit
-                payload.hitPosition = nil
-                payload.hitInstance = nil
+Run.RenderStepped:Connect(function()
+    cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
 
-                hitEntry.position = bestPos
-                hitEntry.instance = bestPart
-                hitEntry.model = bestModel
-                hitEntry.humanoid = bestHumanoid
-                hitEntry.headshot = isHeadshot
-                payload.hits = hitsList
+    for i = #tracers, 1, -1 do
+        local t = tracers[i]
+        local age = os.clock() - t.t
+        if age > 0.42 then
+            pcall(function() t.l:Remove() end)
+            table.remove(tracers, i)
+        else
+            local sp, on = cam:WorldToViewportPoint(t.p)
+            t.l.Visible = on
+            if on then
+                t.l.From = Vector2.new(vp.X * 0.5, vp.Y - 24)
+                t.l.To = Vector2.new(sp.X, sp.Y)
+                t.l.Transparency = 1 - age / 0.42
+            end
+        end
+    end
 
-                lastTargetPos = bestPos
-                CrosshairView.hitmarker(isHeadshot)
+    local live = {}
+
+    for _, p in ipairs(Plrs:GetPlayers()) do
+        local c = p.Character
+        if p ~= LP and c and c:IsDescendantOf(workspace)
+            and c:GetAttribute("CurrentHighlight") ~= "SpawnProtection" then
+            live[c] = true
+            render(c)
+        end
+    end
+
+    if not bots or not bots.Parent then bots = workspace:FindFirstChild("BotCharacters") end
+    if bots then
+        for _, m in ipairs(bots:GetChildren()) do
+            if m:IsA("Model") and m:IsDescendantOf(workspace)
+                and m:GetAttribute("CurrentHighlight") ~= "SpawnProtection" then
+                live[m] = true
+                render(m)
+            end
+        end
+    end
+
+    if not dummies or not dummies.Parent then
+        local sr = workspace:FindFirstChild("Shooting Range")
+        dummies = sr and sr:FindFirstChild("Dummies") or nil
+    end
+    if dummies then
+        for _, m in ipairs(dummies:GetChildren()) do
+            if m:IsA("Model") then
+                live[m] = true
+                render(m)
+            end
+        end
+    end
+
+    for model, e in pairs(entries) do
+        if not live[model] then
+            if model.Parent then
+                hide(e)
+                highlight(model, false)
             else
-                lastTargetPos = nil
+                drop(model)
             end
         end
     end
-    return RequestActionSync:FireServer(payload, ...)
+end)
+
+local function watch(p)
+    if p == LP then return end
+    p.CharacterRemoving:Connect(function(c)
+        task.wait(0.2)
+        drop(c)
+    end)
 end
 
-local ProxyFakeBullet = {}
-function ProxyFakeBullet:FireServer(muzzleCF, lookVec, dist, ...)
-    if getgenv().SilentAim.Enabled and lastTargetPos and typeof(muzzleCF) == "CFrame" then
-        local delta = lastTargetPos - muzzleCF.Position
-        local mag = delta.Magnitude
-        if mag > 0.5 then
-            lookVec = delta / mag
-            dist = mag
-        end
-    end
-    return ReplicateFakeBullet:FireServer(muzzleCF, lookVec, dist, ...)
-end
+for _, p in ipairs(Plrs:GetPlayers()) do watch(p) end
+Plrs.PlayerAdded:Connect(watch)
+Plrs.PlayerRemoving:Connect(function(p)
+    if p.Character then drop(p.Character) end
+end)
 
-local hookedSync = false
-for idx, uv in pairs(getupvalues(AttemptShoot)) do
-    if uv == RequestActionSync then
-        setupvalue(AttemptShoot, idx, ProxyActionSync)
-        hookedSync = true
-    elseif uv == ReplicateFakeBullet then
-        setupvalue(AttemptShoot, idx, ProxyFakeBullet)
-    end
-end
-
-if hookedSync then
-    notify("Silent Aim", "Thanh cong: Da bat Silent Aim + ESP", 3)
-else
-    notify("Silent Aim", "Fail: Khong gan duoc proxy vao RequestActionSync", 4)
-end
+pcall(SG.SetCore, SG, "SendNotification", {Title = "Pixel Arena", Text = "By luhscripter", Duration = 3})
